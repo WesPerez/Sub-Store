@@ -88,7 +88,7 @@ class InstallationTests(unittest.TestCase):
         (self.payload / 'systemd').mkdir(parents=True)
         (self.payload / 'project.json').write_text(json.dumps(common.PROJECT))
         (self.payload / 'REVISION').write_text(B + '\n')
-        (self.payload / 'watch.py').write_text('# tested script\n')
+        (self.payload / 'native.py').write_text('# tested script\n')
         for suffix in ('.service', '.timer'):
             (self.payload / 'systemd' / (updater.UNIT + suffix)).write_text(updater.MARKER + '\n# new\n')
         old = self.base / 'releases' / A
@@ -113,7 +113,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual((self.base / 'previous').resolve().name, A)
         self.assertEqual(self.config.read_text(), '{"host_specific":"preserved"}')
         self.assertEqual(other.read_text(), 'another project')
-        self.assertIn(str(self.base / 'current/watch.py'), self.command.read_text())
+        self.assertIn(str(self.base / 'current/native.py'), self.command.read_text())
 
     def test_failed_reload_restores_previous_pointer_and_unit_files(self):
         service = self.units / (updater.UNIT + '.service')
@@ -141,7 +141,7 @@ class InstallationTests(unittest.TestCase):
     def test_ci_snapshot_with_same_sha_cannot_be_replaced(self):
         release = self.base / 'releases' / B
         release.mkdir()
-        (release / 'watch.py').write_text('different content')
+        (release / 'native.py').write_text('different content')
         with patch.object(updater, 'run'):
             with self.assertRaises(common.Rejected):
                 updater.activate(self.prepared, self.verified)

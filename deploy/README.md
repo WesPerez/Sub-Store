@@ -11,18 +11,17 @@
 ## 运行布局
 
 - `/root/sub-store-repo`：源码，`mine` 分支。
-- `/opt/sub-store/docker-compose.yml` 和 `.env`：宿主部署配置；`.env` 只存当前 CI 验证的镜像 digest。
-- `/var/lib/sub-store/data`：应用数据，容器中为 `/opt/app/data`；禁止加入 Git、CI 或普通缓存清理。
+- `/opt/sub-store/current`：指向经 CI 验证的 `/opt/sub-store/releases/<完整 SHA>`，包含 `runtime.squashfs`、`image.json` 和 `SHA256SUMS`。
+- `sub-store.service`：由 systemd 挂载运行包并监听 `127.0.0.1:13001`；运行环境来自 `/etc/sub-store/native.env`。
+- `/var/lib/sub-store/data`：通过 systemd 绑定到 `/opt/app/data` 的应用数据，须保留为独立目录。
 - `/etc/sub-store/htpasswd`：网页登录口令散列；`admin-credentials.json` 为首次交付凭据，root 专用。
 - `/etc/sub-store/auto-update.json`：只含本机更新器配置，0600。
 - `/var/lib/sub-store-auto-update`：更新证据、事务和最近一组恢复点；敏感状态按 root 专用权限存储。
-- `/etc/nginx/snippets/substore.conf`：入口配置，容器仅映射回环地址 `127.0.0.1:13001`。
+- `/etc/nginx/snippets/substore.conf`：公网路由及管理认证，转发至原有回环地址。
 
 规范源码目录为 `/root/sub-store-repo`。每次源码交付完成后应检出干净的 `mine`，并核对完整 SHA 与 `origin/mine` 及 GitHub 实时分支头相同；隔离候选工作树不代替此同步。
 
-首次部署先通过本仓库 GitHub-hosted CI，验证成功的完整 SHA、运行编号及 `image-metadata` 产物，按其中 digest 拉取并首启 Compose。首次创建 `/var/lib/sub-store/data` 时须设为 UID/GID `1000:1000`，供镜像内的 `node` 用户写入。启用 Nginx 前创建 `/var/log/sub-store` 和 `/etc/sub-store/htpasswd`，使 Nginx worker 能读取认证文件。口令文件不进入仓库。
-
-GHCR 包若为私有，部署用户需预先配置具有该包读取权限的 Docker 登录；凭据留在宿主 Docker 凭据配置中，不写入 `.env`、仓库或更新器配置。镜像通过完整 digest 拉取，`mine` 标签只作查阅用途。
+首次部署从同一通过的 GitHub-hosted CI 获取 `native-runtime`、`image-metadata` 和 `auto-update` 证据，核对完整源码 SHA、运行编号、镜像摘要及 `SHA256SUMS`。在 `/opt/sub-store/.deploy.lock` 下布置 `releases/<完整 SHA>` 及 `current`，安装对应提交的 `deploy/native/sub-store.service`。配置 `/etc/sub-store/native.env`，使应用仅监听回环地址。`/var/lib/sub-store/data` 须由 UID/GID `1000:1000` 持有。启用服务前创建 `/var/log/sub-store` 和 `/etc/sub-store/htpasswd`，使 Nginx worker 能读取认证文件。运行环境和口令保存在宿主私有文件。
 
 再安装同一 CI 的自动更新器：
 
@@ -32,7 +31,7 @@ sub-store-auto-update check
 sub-store-auto-update poll
 ```
 
-后续推送 `mine` 会触发 CI；timer 只接受完整通过的构建、核验发布的镜像 digest，检查健康状态和原挂载/端口。升级前停服生成一致的目录数据恢复副本，健康失败只回滚镜像及部署配置，保留最新业务数据。任意数据格式迁移无法通过自动镜像回滚逆转，需要协调时提交 `deploy/auto-deploy.json`，内容 `{"version":1,"automatic":false}`。
+后续推送 `mine` 会触发 CI。定时器检查精确 CI 证据，切换前停服备份，切换后复验健康。手动检查与发布使用 [同一个更新入口](auto-update/README.md)。
 
 ## 前端与验证
 
@@ -40,4 +39,4 @@ sub-store-auto-update poll
 
 CI 使用独立合成订阅验证逐源流量、组合下载、完整 Mihomo 文件、签名分享与错误 token，使用真实 Nginx 验证管理认证、子路径页面和静态资源。浏览器验收实际点击文件、订阅及格式面板的复制按钮，再以无认证请求检查下载，并覆盖分享复用、撤销后的重建与错误提示。不会读取生产订阅或凭据。
 
-GitHub 发布证据使用与 Watchdeck 相同的 run-bound 草稿 Release ZIP，避免占用有限的 Actions artifact 存储。CI 公共辅助文件来源记录在 `ci-baseline.json`。后台只拉取已验证镜像，绝不在宿主机安装依赖或构建。
+GitHub 发布证据使用与 Watchdeck 相同的 run-bound 草稿 Release ZIP，避免占用有限的 Actions artifact 存储。CI 公共辅助文件来源记录在 `ci-baseline.json`。宿主更新器下载经验证的原生运行包。

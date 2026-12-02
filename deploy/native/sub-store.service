@@ -2,6 +2,8 @@
 Description=Sub-Store
 After=network-online.target
 Wants=network-online.target
+ConditionPathExists=|!/opt/sub-store/native-hold
+ConditionPathExists=|/run/sub-store-candidate-start
 
 [Service]
 User=1000

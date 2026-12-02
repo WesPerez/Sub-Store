@@ -41,7 +41,7 @@ def prepare(source, verified, work, *, force=False):
         raise Rejected('Updater artifact has an unexpected file inventory')
     payload = work / 'payload'
     unpack_tar(work / 'artifact/auto-update.tar.gz', payload, prefix='auto-update', limit=4 * 1024**2)
-    required = {'project.json', 'REVISION', 'watch.py', 'install.py', 'updater.py',
+    required = {'project.json', 'REVISION', 'watch.py', 'native.py', 'install.py', 'updater.py',
                 'common.py', 'sources.py', 'adapters.py', 'ci_evidence.py', 'backup_capacity.py',
                 'systemd/' + UNIT + '.service', 'systemd/' + UNIT + '.timer'}
     if not all((payload / name).is_file() for name in required):
@@ -75,7 +75,7 @@ def activate(prepared, verified, *, config_source=None, force=False):
         if config_source is not None and CONFIG.exists() and CONFIG.read_bytes() != Path(config_source).read_bytes():
             raise Rejected('Host configuration already exists; update it explicitly')
         target_config = Path(config_source) if config_source is not None else CONFIG
-        run(['/usr/bin/python3', '-B', payload / 'watch.py', 'check', '--config', target_config])
+        run(['/usr/bin/python3', '-B', payload / 'native.py', 'check', '--config', target_config])
         release = BASE / 'releases' / sha
         release.parent.mkdir(parents=True, exist_ok=True)
         if release.exists():
@@ -88,7 +88,7 @@ def activate(prepared, verified, *, config_source=None, force=False):
         else:
             shutil.copytree(payload, release)
         changes = {COMMAND: (('#!/bin/sh\n' + MARKER + '\nexec /usr/bin/python3 -B ' +
-                              str(BASE / 'current/watch.py') + ' "$@"\n').encode(), 0o755)}
+                              str(BASE / 'current/native.py') + ' "$@"\n').encode(), 0o755)}
         for unit in (payload / 'systemd').iterdir():
             changes[UNIT_ROOT / unit.name] = (unit.read_bytes(), 0o644)
         if config_source is not None and not CONFIG.exists():
@@ -102,11 +102,11 @@ def activate(prepared, verified, *, config_source=None, force=False):
         write_json(BASE / 'install-backup.json', {'files': before, 'pointers': pointers})
         reload_needed = any(p.parent == UNIT_ROOT for p in changes)
         try:
-            for path, (data, mode) in changes.items():
-                atomic(path, data, mode)
             if pointers['current'] and pointers['current'] != str(release):
                 switch(BASE, 'previous', Path(pointers['current']))
             switch(BASE, 'current', release)
+            for path, (data, mode) in changes.items():
+                atomic(path, data, mode)
             if reload_needed:
                 run(['systemctl', 'daemon-reload'], timeout=30)
             write_json(BASE / 'installed.json', {'sha': sha, 'source': verified['source'],
