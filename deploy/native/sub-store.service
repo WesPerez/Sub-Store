@@ -1,0 +1,34 @@
+[Unit]
+Description=Sub-Store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=1000
+Group=1000
+RootImage=/opt/sub-store/current/runtime.squashfs
+MountAPIVFS=yes
+WorkingDirectory=/opt/app/data
+EnvironmentFile=/etc/sub-store/native.env
+BindReadOnlyPaths=/etc/hosts /etc/resolv.conf
+BindPaths=/var/lib/sub-store/data:/opt/app/data
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=64M,mode=1777
+ExecStart=/usr/local/bin/node /opt/app/sub-store.bundle.js
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=45
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+MemoryMax=512M
+MemorySwapMax=512M
+TasksMax=128
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

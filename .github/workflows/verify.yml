@@ -91,12 +91,18 @@ jobs:
         run: python3 -B scripts/publish-image.py
       - name: Package verified updater
         run: python3 -B deploy/auto-update/package.py --output "$RUNNER_TEMP/auto-update.tar.gz"
+      - name: Package the accepted runtime for systemd
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+        run: |
+          command -v mksquashfs || { sudo apt-get -qq update && sudo apt-get -qy install squashfs-tools; }
+          bash deploy/native/package.sh "$RUNNER_TEMP/native-runtime"
       - name: Save immutable CI evidence
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 -B scripts/ci_release_artifacts.py --name image-metadata --path image-metadata.json
+          python3 -B scripts/ci_release_artifacts.py --name native-runtime --path "$RUNNER_TEMP/native-runtime"
           python3 -B scripts/ci_release_artifacts.py --name auto-update --path "$RUNNER_TEMP/auto-update.tar.gz"
       - name: Save synthetic acceptance evidence
         if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
