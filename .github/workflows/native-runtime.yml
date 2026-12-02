@@ -1,0 +1,52 @@
+name: Verified native runtime
+on:
+  push:
+    branches: [native-runtime]
+    paths: ['.github/workflows/native-runtime.yml', 'deploy/native/image.json']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.CI_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Export the verified Linux userspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(jq -er .image deploy/native/image.json)
+          revision=$(jq -er .revision deploy/native/image.json)
+          [[ $image =~ ^ghcr.io/wesperez/sub-store@sha256:[0-9a-f]{64}$ ]]
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          docker pull --platform linux/amd64 "$image"
+          test "$(docker inspect --type=image -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$revision"
+          container=$(docker create --platform linux/amd64 "$image")
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          tree="$RUNNER_TEMP/rootfs"
+          mkdir -p "$tree" output
+          docker export "$container" | sudo tar --numeric-owner -xpf - -C "$tree"
+          sudo chmod 755 "$tree"
+          sudo chroot "$tree" /usr/local/bin/node --check /opt/app/sub-store.bundle.js
+          test -f "$tree/opt/app/frontend/index.html"
+          sudo install -d "$tree/dev/shm" "$tree/run" "$tree/proc" "$tree/sys"
+          sudo touch "$tree/etc/hosts" "$tree/etc/resolv.conf"
+          command -v mksquashfs || { sudo apt-get -qq update && sudo apt-get -qy install squashfs-tools; }
+          sudo mksquashfs "$tree" output/runtime.squashfs -noappend -comp zstd -no-progress
+          cp deploy/native/image.json output/
+          (cd output && sha256sum runtime.squashfs image.json > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime
+          path: output/
+          compression-level: 0
+          retention-days: 7
