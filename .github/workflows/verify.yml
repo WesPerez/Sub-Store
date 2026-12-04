@@ -15,12 +15,18 @@ name: Verify and publish Sub-Store
         default: false
 permissions:
   contents: read
+env:
+  CI_FALLBACK_CONTRACT: '1'
+  CI_FALLBACK_RELEASE_ARTIFACTS: '1'
+  SOURCE_REPOSITORY: ${{ vars.CI_PRIMARY_REPOSITORY || github.repository }}
+  SOURCE_REF: ${{ vars.CI_SOURCE_REF || github.ref }}
+  SOURCE_EVENT: ${{ vars.CI_SOURCE_EVENT || github.event_name }}
 concurrency:
   group: sub-store-verify-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   verify:
-    if: github.repository == 'WesPerez/Sub-Store'
+    if: (vars.CI_PRIMARY_REPOSITORY || github.repository) == 'WesPerez/Sub-Store'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -83,24 +89,24 @@ jobs:
       run: |
         python3 -B scripts/acceptance.py --http-only
     - name: Log in to GHCR
-      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
       uses: docker/login-action@v3
       with:
         registry: ghcr.io
-        username: ${{ github.repository_owner }}
-        password: ${{ secrets.GITHUB_TOKEN }}
+        username: ${{ vars.CI_PRIMARY_OWNER || github.repository_owner }}
+        password: ${{ secrets.CI_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
     - name: Publish the accepted image and record its digest
-      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
       run: python3 -B scripts/publish-image.py
     - name: Package verified updater
       run: python3 -B deploy/auto-update/package.py --output "$RUNNER_TEMP/auto-update.tar.gz"
     - name: Package the accepted runtime for systemd
-      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
       run: |
         command -v mksquashfs || { sudo apt-get -qq update && sudo apt-get -qy install squashfs-tools; }
         bash deploy/native/package.sh "$RUNNER_TEMP/native-runtime"
     - name: Save immutable CI evidence
-      if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
@@ -108,7 +114,7 @@ jobs:
         python3 -B scripts/ci_release_artifacts.py --name native-runtime --path "$RUNNER_TEMP/native-runtime"
         python3 -B scripts/ci_release_artifacts.py --name auto-update --path "$RUNNER_TEMP/auto-update.tar.gz"
     - name: Save synthetic acceptance evidence
-      if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/mine'
+      if: always() && env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: python3 -B scripts/ci_release_artifacts.py --name acceptance-evidence --path acceptance-output --if-no-files-found ignore
