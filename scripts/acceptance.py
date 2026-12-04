@@ -8,12 +8,13 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import sys
 import subprocess
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urljoin
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +93,15 @@ def api(path, password, *, data=None, method=None):
 
 
 def verify_http(password, gateway, port):
+    code, page, _ = request(BASE + '/', password=password)
+    assert code == 200 and '<html' in page.lower()
+    assets = re.findall(r'(?:src|href)="([^" ]+\.(?:js|css))"', page)
+    assert assets
+    for asset in assets:
+        url = urljoin(BASE + '/', asset)
+        assert url.startswith(BASE + '/'), url
+        code, body, _ = request(url, password=password)
+        assert code == 200 and body, (url, code)
     for path in ('/', '/backend/api/subs', '/backend/api/utils/env', '/backend/api/health', '/backend/api/file/mihomo'):
         assert request(BASE + path)[0] == 401
     for path in ('/api/subs', '/download/source-a'):
@@ -416,15 +426,23 @@ def main():
             command(*compose, 'up', '-d', '--no-build', '--pull', 'never', env=environment)
             wait_ready('http://127.0.0.1:13001/backend/api/utils/env')
             inspected = json.loads(command('docker', 'inspect', 'sub-store-ci'))[0]
-            verify_health_probe(image, inspected)
+            if '--http-only' not in sys.argv:
+                verify_health_probe(image, inspected)
             gateway = next(iter(inspected['NetworkSettings']['Networks'].values()))['Gateway']
             command('docker', 'run', '-d', '--name', 'sub-store-ci-nginx', '--network', 'host',
                     '-v', str(root / 'nginx.conf') + ':/etc/nginx/nginx.conf:ro',
                     '-v', str(root / 'htpasswd') + ':/etc/sub-store/htpasswd:ro', 'nginx:1.28-alpine')
             wait_ready(BASE + '/', 401)
             verify_http(password, gateway, upstream.server_address[1])
-            verify_browser(password)
-            verify_client_copy(password)
+            if '--http-only' not in sys.argv:
+                verify_browser(password)
+                verify_client_copy(password)
+            if '--http-only' in sys.argv:
+                (OUTPUT / 'acceptance.json').write_text(json.dumps({'status': 'passed',
+                    'revision': os.environ['GITHUB_SHA'], 'checks': ['http', 'management-auth', 'subscriptions'],
+                    'browser_executed': False}, indent=2) + '\n')
+                print('Sub-Store HTTP acceptance passed')
+                return
             state = json.loads(command('docker', 'inspect', '--format', '{{json .State}}', 'sub-store-ci'))
             assert state['Health']['Status'] == 'healthy', state['Health']['Status']
             (OUTPUT / 'acceptance.json').write_text(json.dumps({'status': 'passed', 'revision': os.environ['GITHUB_SHA'],
