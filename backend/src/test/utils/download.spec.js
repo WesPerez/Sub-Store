@@ -218,6 +218,42 @@ describe('download github proxy regex', function () {
         expect(maxActiveRequests).to.equal(1);
     });
 
+    it('shares a simultaneous miss once and releases success and failure', async function () {
+        const url = 'https://example.com/shared';
+        const burst = () => Array.from({ length: 100 }, () => download(url));
+        responseBody = '  ';
+        const failed = await Promise.allSettled(burst());
+        expect(failed.every(item => item.status === 'rejected')).to.equal(true);
+        expect(capturedUrls).to.have.length(1);
+        responseBody = 'good';
+        expect(await Promise.all(burst())).to.deep.equal(Array(100).fill('good'));
+        expect(capturedUrls).to.have.length(2);
+        resourceCache.revokeAll();
+        await download(url);
+        expect(capturedUrls).to.have.length(3);
+    });
+
+    it('isolates refreshes, headers, clients and timeouts', async function () {
+        const url = 'https://example.com/isolated';
+        const headerUrl = url + '#headers=' + encodeURIComponent('{"X-Test":"1"}');
+        await Promise.all([
+            download(url), download(url, 'different'), download(url, undefined, 123),
+            download(url + '#noCache'), download(url + '#noCache'),
+            download(headerUrl), download(headerUrl),
+        ]);
+        expect(capturedUrls).to.have.length(7);
+    });
+
+    it('does not retain completed results in standalone clients', async function () {
+        openApi.ENV = () => ({ isNode: false });
+        const url = 'https://example.com/client';
+        await Promise.all([download(url), download(url)]);
+        responseBody = 'updated';
+        resourceCache.revokeAll();
+        expect(await download(url)).to.equal('updated');
+        expect(capturedUrls).to.have.length(2);
+    });
+
     it('keeps noFlow during custom cache refreshes', async function () {
         for (const awaitCustomCache of [true, false]) {
             const cacheKey = `refresh-${awaitCustomCache}`;

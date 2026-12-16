@@ -28,7 +28,23 @@ const clashPreprocessor = PROXY_PREPROCESSORS.find(
     (processor) => processor.name === 'Clash Pre-processor',
 );
 
-const tasks = new Map();
+// Keep only outstanding work. An overflow uses the existing request queue.
+const inflight = new Map();
+const MAX_SHARED_DOWNLOADS = 128;
+
+async function shareDownload(key, start) {
+    if (!key) return start();
+    const pending = inflight.get(key);
+    if (pending) return pending;
+    if (inflight.size >= MAX_SHARED_DOWNLOADS) return start();
+    const request = start();
+    inflight.set(key, request);
+    try {
+        return await request;
+    } finally {
+        inflight.delete(key);
+    }
+}
 
 function buildDownloadRegex(pattern = '') {
     const trimmed = `${pattern}`.trim();
@@ -345,30 +361,7 @@ export default async function download(
         }
     }
 
-    if (!isNode && tasks.has(id)) {
-        return formatDownloadResult(
-            await finalizeDownloadedBody(await tasks.get(id), {
-                ageSecretKey,
-                preprocess,
-                url: safeUrl,
-            }),
-            returnRaw,
-        );
-    }
-
-    const http = HTTP({
-        headers: {
-            ...(customHeaders || { 'User-Agent': userAgent }),
-            ...(isStash && proxy
-                ? { 'X-Stash-Selected-Proxy': encodeURIComponent(proxy) }
-                : {}),
-            ...(isShadowRocket && proxy ? { 'X-Surge-Policy': proxy } : {}),
-        },
-        timeout: requestTimeout,
-    });
-
     let result;
-    let rawResult;
 
     // try to find in app cache
     const cached = resourceCache.get(id);
@@ -378,7 +371,6 @@ export default async function download(
                 customHeaders ? JSON.stringify(customHeaders) : userAgent
             }`,
         );
-        rawResult = cached;
         result = await finalizeDownloadedBody(cached, {
             ageSecretKey,
             preprocess,
@@ -394,15 +386,43 @@ export default async function download(
                 ? { strictSSL: false }
                 : { insecure: true }
             : undefined;
-        $.info(
-            `Downloading...\n${
-                customHeaders
-                    ? JSON.stringify(customHeaders)
-                    : `User-Agent: ${userAgent}`
-            }\nTimeout: ${requestTimeout}\nProxy: ${proxy}\nInsecure: ${!!insecure}\nPreprocess: ${preprocess}\nURL: ${safeUrl}`,
-        );
-        try {
-            let { body, headers, statusCode } = await runBackendRequestTask(
+        // Share only ordinary, identical GETs. Keep credentials, forced
+        // refreshes, decryption and optimistic fallback outside the map.
+        const key =
+            !noCache &&
+            !$arguments?.noCache &&
+            !customCacheKey &&
+            !ageSecretKey &&
+            !customHeaders &&
+            !proxy &&
+            !insecure &&
+            !url.includes('@') &&
+            typeof userAgent === 'string' &&
+            Number.isFinite(requestTimeout)
+                ? JSON.stringify([
+                      rawUrl, url, userAgent, requestTimeout,
+                      !!preprocess, cacheThreshold, isNode,
+                  ])
+                : null;
+        const fetchRemote = async () => {
+            const http = HTTP({
+                headers: {
+                    ...(customHeaders || { 'User-Agent': userAgent }),
+                    ...(isStash && proxy
+                        ? { 'X-Stash-Selected-Proxy': encodeURIComponent(proxy) }
+                        : {}),
+                    ...(isShadowRocket && proxy ? { 'X-Surge-Policy': proxy } : {}),
+                },
+                timeout: requestTimeout,
+            });
+            $.info(
+                `Downloading...\n${
+                    customHeaders
+                        ? JSON.stringify(customHeaders)
+                        : `User-Agent: ${userAgent}`
+                }\nTimeout: ${requestTimeout}\nProxy: ${proxy}\nInsecure: ${!!insecure}\nPreprocess: ${preprocess}\nURL: ${safeUrl}`,
+            );
+            const { body, headers, statusCode } = await runBackendRequestTask(
                 () =>
                     http.get({
                         url,
@@ -431,9 +451,9 @@ export default async function download(
                     );
                 }
             }
-            if (body.replace(/\s/g, '').length === 0)
-                throw new Error(new Error('远程资源内容为空'));
-            result = await finalizeDownloadedBody(body, {
+            if (!body || !/\S/.test(body))
+                throw new Error('远程资源内容为空');
+            const finalized = await finalizeDownloadedBody(body, {
                 ageSecretKey,
                 preprocess,
                 url: safeUrl,
@@ -450,8 +470,8 @@ export default async function download(
                     shouldCache = false;
                 }
             }
-            if (!result.shouldCache) {
-                $.error(result.cacheReason);
+            if (!finalized.shouldCache) {
+                $.error(finalized.cacheReason);
                 shouldCache = false;
             }
             if (shouldCache) {
@@ -469,8 +489,10 @@ export default async function download(
                     $.write(body, customCacheKey);
                 }
             }
-
-            rawResult = body;
+            return finalized;
+        };
+        try {
+            result = await shareDownload(key, fetchRemote);
         } catch (e) {
             if (customCacheKey) {
                 const cached = $.read(customCacheKey);
@@ -513,9 +535,6 @@ export default async function download(
         );
     }
 
-    if (!isNode) {
-        tasks.set(id, rawResult);
-    }
     return formatDownloadResult(result, returnRaw);
 }
 
