@@ -1,0 +1,138 @@
+name: Verify and publish Sub-Store
+'on':
+  push:
+    branches:
+    - mine
+  pull_request:
+    branches:
+    - mine
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Run additional diagnostics
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: sub-store-verify-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: (vars.CI_PRIMARY_REPOSITORY || github.repository) == 'WesPerez/Sub-Store'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+      packages: write
+      actions: read
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: Check available space
+      run: df -h . /tmp
+    - uses: actions/setup-node@v6
+      with:
+        node-version-file: .node-version
+    - name: Enable the pinned package manager
+      run: corepack enable
+    - name: Locate package store
+      id: pnpm-store
+      working-directory: backend
+      run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.pnpm-store.outputs.path }}
+        key: substore-pnpm-${{ runner.os }}-${{ hashFiles('backend/pnpm-lock.yaml', '.node-version', 'deploy/frontend.json') }}
+        restore-keys: substore-pnpm-${{ runner.os }}-
+    - name: Install backend dependencies from the lockfile
+      working-directory: backend
+      run: pnpm install --frozen-lockfile
+    - name: Test backend on request
+      if: inputs.extended == true
+      working-directory: backend
+      run: pnpm test
+    - name: Bundle backend once
+      working-directory: backend
+      run: pnpm bundle:esbuild
+    - name: Read pinned frontend identity
+      id: frontend
+      run: python3 -B scripts/frontend.py metadata
+    - uses: actions/checkout@v6
+      with:
+        repository: ${{ steps.frontend.outputs.repository }}
+        ref: ${{ steps.frontend.outputs.revision }}
+        path: frontend-src
+        persist-credentials: false
+    - name: Restore the pinned frontend build
+      id: frontend-cache
+      uses: actions/cache@v4
+      with:
+        path: frontend-src/dist
+        key: substore-frontend-${{ steps.frontend.outputs.revision }}-${{ hashFiles('scripts/frontend.py', 'scripts/frontend-client-share.ts', 'deploy/frontend.json', '.node-version')
+          }}
+    - name: Adapt the frontend subpath
+      run: python3 -B scripts/frontend.py prepare
+      if: steps.frontend-cache.outputs.cache-hit != 'true'
+    - name: Install and build frontend
+      working-directory: frontend-src
+      run: |
+        pnpm install --frozen-lockfile
+        pnpm build
+      if: steps.frontend-cache.outputs.cache-hit != 'true'
+    - name: Verify frontend output and automatic updater
+      run: |
+        python3 -B scripts/frontend.py verify
+    - name: Test updater on request
+      if: inputs.extended == true
+      run: python3 -B -m unittest discover -s deploy/auto-update/tests -p 'test_*.py' -v
+    - name: Build the runtime image on the hosted runner
+      env:
+        FRONTEND_SHA: ${{ steps.frontend.outputs.revision }}
+      run: |
+        docker build --build-arg SOURCE_SHA="$GITHUB_SHA" \
+          --build-arg FRONTEND_SHA="$FRONTEND_SHA" \
+          --tag "ghcr.io/wesperez/sub-store:sha-$GITHUB_SHA" .
+    - name: Verify packaged HTTP, authentication and subscriptions
+      if: inputs.extended == true
+      env:
+        SUBSTORE_TEST_IMAGE: ghcr.io/wesperez/sub-store:sha-${{ github.sha }}
+      run: |
+        python3 -B scripts/acceptance.py --http-only
+    - name: Log in to GHCR
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ vars.CI_PRIMARY_OWNER || github.repository_owner }}
+        password: ${{ secrets.CI_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
+    - name: Publish the accepted image and record its digest
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
+      run: python3 -B scripts/publish-image.py
+    - name: Package verified updater
+      run: python3 -B deploy/auto-update/package.py --output "$RUNNER_TEMP/auto-update.tar.gz"
+    - name: Package the accepted runtime for systemd
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
+      run: |
+        command -v mksquashfs || { sudo apt-get -qq update && sudo apt-get -qy install squashfs-tools; }
+        bash deploy/native/package.sh "$RUNNER_TEMP/native-runtime"
+    - name: Save immutable CI evidence
+      if: env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        python3 -B scripts/ci_release_artifacts.py --name image-metadata --path image-metadata.json
+        python3 -B scripts/ci_release_artifacts.py --name native-runtime --path "$RUNNER_TEMP/native-runtime"
+        python3 -B scripts/ci_release_artifacts.py --name auto-update --path "$RUNNER_TEMP/auto-update.tar.gz"
+    - name: Save synthetic acceptance evidence
+      if: always() && inputs.extended == true && env.SOURCE_EVENT != 'pull_request' && env.SOURCE_REF == 'refs/heads/mine'
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: python3 -B scripts/ci_release_artifacts.py --name acceptance-evidence --path acceptance-output --if-no-files-found ignore
+env:
+  CI_FALLBACK_CONTRACT: '1'
+  CI_FALLBACK_RELEASE_ARTIFACTS: '1'
+  SOURCE_REPOSITORY: ${{ vars.CI_PRIMARY_REPOSITORY || github.repository }}
+  SOURCE_REF: ${{ vars.CI_SOURCE_REF || github.ref }}
+  SOURCE_EVENT: ${{ vars.CI_SOURCE_EVENT || github.event_name }}
