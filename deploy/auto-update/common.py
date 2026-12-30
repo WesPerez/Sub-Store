@@ -43,7 +43,7 @@ def run(args, *, cwd=None, timeout=90, env=None, binary=False, input=None):
     except subprocess.TimeoutExpired:
         raise Deferred('Command timed out: ' + Path(str(args[0])).name) from None
     if result.returncode:
-        # Command output can contain application state or Compose environment values.
+        # Command output can contain application state or environment values.
         raise Deferred(f'{Path(str(args[0])).name} exited {result.returncode}')
     return result.stdout
 

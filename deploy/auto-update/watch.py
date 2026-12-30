@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 
 import adapters
@@ -33,15 +32,14 @@ def load_config(path):
     state = Path(config.get('state_root', str(STATE)))
     if not state.is_absolute() or state.resolve() != state:
         raise Rejected('State root must be an absolute path without symlinks')
-    if app['kind'] == 'compose':
-        if any(not isinstance(app.get(key), str) or not app[key] for key in
-               ('image', 'image_variable', 'image_artifact', 'compose_service', 'container')):
-            raise Rejected('Compose image and service contract is incomplete')
-        for name in app.get('data_directories', []):
-            path = Path(name)
-            if (not path.is_absolute() or path.resolve() != path or path == state
-                    or state in path.parents or path in state.parents):
-                raise Rejected('Application data and updater state must be separate absolute directories')
+    # Keep the original project identity for installed updater compatibility.
+    if any(not isinstance(app.get(key), str) or not app[key] for key in ('image', 'image_artifact')):
+        raise Rejected('Native release image evidence is incomplete')
+    for name in app.get('data_directories', []):
+        path = Path(name)
+        if (not path.is_absolute() or path.resolve() != path or path == state
+                or state in path.parents or path in state.parents):
+            raise Rejected('Application data and updater state must be separate absolute directories')
     for filename in app.get('files', []):
         if Path(filename).is_absolute() or '..' in Path(filename).parts:
             raise Rejected('Runtime file escapes the application root')
@@ -135,7 +133,7 @@ def poll_app(app, state_root, *, apply):
             write_json(directory / 'failed.json', {'sha': sha, 'reason': str(error), 'at': now()})
         return status(directory, app, 'attention', reason=str(error), candidate_sha=sha)
     except Exception as error:
-        # Do not expose GitHub/Compose response bodies, tokens or database data.
+        # Do not expose GitHub response bodies, tokens or database data.
         return status(directory, app, 'attention', reason='Updater error: ' + type(error).__name__, candidate_sha=sha)
 
 

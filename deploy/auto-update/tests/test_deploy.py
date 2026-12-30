@@ -153,33 +153,6 @@ class FilesystemTests(unittest.TestCase):
         with self.assertRaises(common.Deferred):
             adapters.snapshot_directories({'data_directories': [str(live)]}, self.root / 'rejected')
 
-    def test_compose_pulls_only_the_digest_from_verified_ci(self):
-        app = {'kind': 'compose', 'repository': 'owner/app', 'image': 'ghcr.io/owner/app',
-               'image_artifact': 'image-metadata'}
-        metadata = {'repository': 'owner/app', 'revision': B, 'image': app['image'],
-                    'digest': 'sha256:' + 'd' * 64}
-        source = Mock()
-        def artifact(verified, destination, *, name):
-            self.assertEqual(name, 'image-metadata')
-            with zipfile.ZipFile(destination, 'w') as archive:
-                archive.writestr('image-metadata.json', json.dumps(metadata))
-        source.artifact.side_effect = artifact
-        reference = app['image'] + '@' + metadata['digest']
-        inspection = [{'RepoDigests': [reference], 'Config': {'Labels': {
-            'org.opencontainers.image.revision': B,
-            'org.opencontainers.image.source': 'https://github.com/owner/app'}}}]
-        with patch.object(adapters, 'run', side_effect=['', json.dumps(inspection)]) as run:
-            prepared = adapters.prepare(app, source, {'source': {'sha': B}}, self.root)
-        self.assertEqual(prepared['path'], reference)
-        self.assertEqual(run.call_args_list[0].args[0], ['docker', 'pull', reference])
-        metadata['revision'] = A
-        other = self.root / 'wrong-source'
-        other.mkdir()
-        with patch.object(adapters, 'run') as run, self.assertRaises(common.Rejected):
-            adapters.prepare(app, source, {'source': {'sha': B}}, other)
-        run.assert_not_called()
-
-
 class SelectionTests(unittest.TestCase):
     def source(self, rows):
         app = {'repository': 'owner/app', 'workflow': '.github/workflows/build.yml'}
@@ -279,30 +252,6 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(list(self.state.glob('recovery-*')))
         self.assertTrue(common.read(self.state / 'transaction.json')['recovery_discarded'])
 
-    def test_repeated_failed_candidates_retain_only_the_latest_completed_copy(self):
-        current = self.state / 'recovery-current'
-        current.mkdir()
-        (current / 'previous.env').write_text('SUB_STORE_IMAGE=synthetic\n')
-        data = current / 'data'
-        data.mkdir()
-        (data / 'state.json').write_text('{}')
-        app = {**self.app, 'kind': 'compose'}
-        record = {'state': 'rolled_back', 'recovery': str(current), 'previous_sha': A,
-                  'code': {'env_sha256': common.digest(current / 'previous.env')},
-                  'data_directories': [{'backup': str(data), 'files': {'state.json': common.digest(data / 'state.json')}}]}
-        for name, state in [('old-failed', 'rolled_back'), ('unfinished', 'rollback_failed'), ('accepted', 'success')]:
-            path = self.state / ('recovery-' + name)
-            path.mkdir()
-            common.write_json(path / 'result.json', {'project': self.app['id'], 'state': state,
-                'recovery': str(path), 'previous_sha': A})
-        manual = self.state / 'recovery-manual'
-        manual.mkdir()
-        adapters.retire_completed_recoveries(app, self.state, record)
-        self.assertFalse((self.state / 'recovery-old-failed').exists())
-        self.assertTrue((self.state / 'recovery-unfinished').exists())
-        self.assertTrue((self.state / 'recovery-accepted').exists())
-        self.assertTrue(manual.exists())
-
     def test_success_keeps_one_verified_predecessor(self):
         with patch.object(adapters, 'preflight'), patch.object(adapters, 'systemctl'), patch.object(adapters, 'probe'):
             result = adapters.deploy(self.app, self.prepared, self.verified, None, self.state, A)
@@ -358,21 +307,6 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(adapters.recover(self.app, self.state), 'rolled_back')
         self.assertEqual((self.root / 'app').read_bytes(), b'old executable')
         self.assertEqual(common.read(self.state / 'failed.json')['sha'], B)
-
-    def test_compose_rollback_uses_captured_digest_not_moving_tag(self):
-        app = {**self.app, 'kind': 'compose', 'image_variable': 'CHECKIN_IMAGE', 'compose_service': 'check-in'}
-        recovery = self.state / 'recovery'
-        recovery.mkdir()
-        env = b'CHECKIN_IMAGE=repo:main\nPRIVATE_SECRET=synthetic\n'
-        (recovery / 'previous.env').write_bytes(env)
-        (self.root / '.env').write_bytes(b'CHECKIN_IMAGE=repo@sha256:new\nPRIVATE_SECRET=synthetic\n')
-        record = {'code': {'env_sha256': common.digest(recovery / 'previous.env'),
-                          'container': {'reference': 'repo@sha256:' + 'a' * 64}}}
-        with patch.object(adapters, 'compose'):
-            adapters.restore_code(app, recovery, record)
-        after = (self.root / '.env').read_text()
-        self.assertIn('CHECKIN_IMAGE=repo@sha256:' + 'a' * 64, after)
-        self.assertIn('PRIVATE_SECRET=synthetic', after)
 
     def test_runtime_inventory_includes_new_modules(self):
         (self.root / 'server.py').write_text('')

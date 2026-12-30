@@ -2,7 +2,7 @@
 
 本目录维护 `WesPerez/Sub-Store:mine` 的 systemd 更新器。GitHub-hosted CI 验收来源镜像并发布 SquashFS 运行包和更新器。宿主 `sub-store-auto-update.timer` 约每两分钟调用 `sub-store-auto-update poll --apply`。
 
-`project.json` 固定仓库、工作流及必需 job。运行包、来源镜像证据和更新器来自同一成功构建，完整源码 SHA、镜像 digest 和运行包校验和均需一致。只有生产分支向前推进的提交才可部署。上游重建使用 `deploy/upstream-transition.json`，见 [分支与发布](../../BRANCH_DEPLOYMENT.md)。现有 `config.example.json` 沿用首次部署时的配置格式，原生更新器读取其中的更新开关、源镜像名称、健康探针、锁和数据目录。
+`project.json` 固定仓库、工作流及必需 job。运行包、来源镜像证据和更新器来自同一成功构建，完整源码 SHA、镜像 digest 和运行包校验和均需一致。只有生产分支向前推进的提交才可部署。上游重建使用 `deploy/upstream-transition.json`，见 [分支与发布](../../BRANCH_DEPLOYMENT.md)。现有 `config.example.json` 沿用首次部署时的配置格式，`kind` 仅用来与已安装更新器核对同一项目身份。宿主入口为 `native.py`，不再读取旧容器名和 Compose 服务名。原生更新器读取其中的更新开关、源镜像名称、健康探针、锁和数据目录。
 
 宿主使用 Python 3.11+、git、curl、sha256sum、systemd 和已登录的 gh。systemd 挂载托管 CI 打包的 SquashFS 运行时，宿主无需 Docker 或安装构建依赖。
 

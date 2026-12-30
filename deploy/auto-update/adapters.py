@@ -1,21 +1,17 @@
 """Application delivery adapters; never install dependencies or build on the host."""
-from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import sqlite3
 import backup_capacity
 import stat
-import subprocess
 import time
 import uuid
 
-from common import (Deferred, Rejected, SHA, DIGEST, atomic, digest, locks, now, read, run,
-                    seal, switch, unpack_tar, unpack_zip, verify_tree, write_json, WATCHDECK_LARGE_MEMBERS)
+from common import (Deferred, Rejected, SHA, atomic, digest, locks, now, read, run,
+                    switch, unpack_tar, unpack_zip, verify_tree, write_json, WATCHDECK_LARGE_MEMBERS)
 
 
 def systemctl(action, units):
@@ -55,27 +51,11 @@ def probe(app, *, attempts=1):
                         response = json.loads(stream.readline(8 * 1024**2))
                 if not response.get('ok'):
                     raise Deferred('Schedule control backend did not pass acceptance')
-            if app['kind'] == 'compose':
-                state = json.loads(run(['docker', 'inspect', '--format', '{{json .State}}', app['container']]))
-                if state.get('Health', {}).get('Status') != 'healthy':
-                    raise Deferred('Container is not healthy')
             return
         except (Deferred, OSError, ValueError):
             if attempt + 1 == attempts:
                 raise Deferred('Application health acceptance failed') from None
             time.sleep(2)
-
-
-def container(app):
-    # Inspection can include secrets; only selected non-secret fields escape here.
-    obj = json.loads(run(['docker', 'inspect', app['container']]))[0]
-    image = json.loads(run(['docker', 'image', 'inspect', obj['Image']]))[0]
-    refs = [value for value in image.get('RepoDigests', []) if value.startswith(app['image'] + '@sha256:')]
-    return {'id': obj['Id'], 'image_id': obj['Image'], 'reference': refs[0] if len(refs) == 1 else obj['Image'],
-            'sha': image.get('Config', {}).get('Labels', {}).get('org.opencontainers.image.revision'),
-            'mounts': sorted((m['Source'], m['Destination'], m['RW']) for m in obj['Mounts']),
-            'networks': sorted(obj['NetworkSettings']['Networks']),
-            'ports': obj['HostConfig']['PortBindings']}
 
 
 def current(app):
@@ -89,7 +69,7 @@ def current(app):
     elif app['kind'] == 'console':
         value = (root / 'REVISION').read_text().strip()
     else:
-        value = container(app)['sha']
+        raise Rejected('Unsupported deployment type')
     if not SHA.fullmatch(value or ''):
         raise Deferred('Cannot identify the complete running source revision')
     return value
@@ -143,8 +123,6 @@ def recovery_capacity(app, destination, *, include_code=True):
         if Path(app['runtime_record']).is_file():
             plan.file(app['runtime_record'], 'previous-runtime.json')
         # Build/dependency directories are renamed on this filesystem, not copied.
-    elif kind == 'compose':
-        plan.file(root / '.env', 'previous.env')
     for index, filename in enumerate(app.get('databases', [])):
         plan.file(filename, 'databases/%d-%s' % (index, Path(filename).name), sqlite=True)
     for index, filename in enumerate(app.get('data_directories', [])):
@@ -228,27 +206,6 @@ def prepare(app, source, verified, work):
     sha = verified['source']['sha']
     kind = app['kind']
     work = Path(work)
-    if kind == 'compose':
-        archive = work / 'image-metadata.zip'
-        source.artifact(verified, archive, name=app['image_artifact'])
-        destination = work / 'image-metadata'
-        if unpack_zip(archive, destination, limit=64 * 1024) != {'image-metadata.json'}:
-            raise Rejected('CI image metadata inventory differs')
-        metadata = read(destination / 'image-metadata.json')
-        if (metadata.get('repository') != app['repository'] or metadata.get('revision') != sha
-                or metadata.get('image') != app['image'] or not DIGEST.fullmatch(metadata.get('digest', ''))):
-            raise Rejected('CI image metadata differs from the verified source')
-        ref = app['image'] + '@' + metadata['digest']
-        run(['docker', 'pull', ref], timeout=300)
-        image = json.loads(run(['docker', 'image', 'inspect', ref]))[0]
-        labels = image.get('Config', {}).get('Labels') or {}
-        if (labels.get('org.opencontainers.image.revision') != sha
-                or labels.get('org.opencontainers.image.source') != 'https://github.com/' + app['repository']):
-            raise Rejected('Published image source differs from the verified build')
-        refs = [r for r in image.get('RepoDigests', []) if r.startswith(app['image'] + '@sha256:')]
-        if refs != [ref]:
-            raise Rejected('Published image digest differs from the CI evidence')
-        return {'path': refs[0], 'sha256': refs[0].split('@sha256:')[1]}
     if kind == 'native':
         archive = work / app['archive'].replace('{sha}', sha)
         try:
@@ -368,30 +325,7 @@ def code_backup(app, recovery):
         previous = (root / 'previous').resolve() if (root / 'previous').exists() else target
         verify_tree(previous, previous.name, app['repository'])
         return {'current': str(target), 'previous': str(previous)}
-    shutil.copy2(root / '.env', recovery / 'previous.env')
-    return {'container': container(app), 'env_sha256': digest(recovery / 'previous.env')}
-
-
-def compose(app, *args):
-    # Same canonical Compose settings and deployment lock as compose-release.sh;
-    # the caller holds that lock over env update, replacement and acceptance.
-    environment = {k: v for k, v in os.environ.items() if k not in
-                   ('COMPOSE_FILE', 'COMPOSE_PROJECT_NAME', 'COMPOSE_PROFILES', app['image_variable'])}
-    return run(['docker', '--host', 'unix:///var/run/docker.sock', 'compose', '--env-file', '.env',
-                '-f', 'docker-compose.yml', *args], cwd=app['root'], env=environment, timeout=240)
-
-
-def set_image(app, reference):
-    path = Path(app['root']) / '.env'
-    text = path.read_text()
-    key = app['image_variable']
-    lines = text.splitlines(keepends=True)
-    matches = [i for i, line in enumerate(lines) if line.startswith(key + '=')]
-    if len(matches) != 1:
-        raise Rejected('Compose image setting is missing or ambiguous')
-    lines[matches[0]] = key + '=' + reference + '\n'
-    mode = path.stat().st_mode & 0o777
-    atomic(path, ''.join(lines).encode(), mode)
+    raise Rejected('Unsupported deployment type')
 
 
 def apply_code(app, prepared, recovery, source, sha):
@@ -418,8 +352,7 @@ def apply_code(app, prepared, recovery, source, sha):
         run(['git', '-C', root, 'merge', '--ff-only', sha])
         atomic(Path(app['runtime_record']), (payload / 'release.json').read_bytes())
     else:
-        set_image(app, prepared['path'])
-        compose(app, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps', app['compose_service'])
+        raise Rejected('Unsupported deployment type')
 
 
 def restore_code(app, recovery, record):
@@ -464,12 +397,7 @@ def restore_code(app, recovery, record):
         else:
             Path(app['runtime_record']).unlink(missing_ok=True)
     else:
-        previous_env = recovery / 'previous.env'
-        if digest(previous_env) != record['code']['env_sha256']:
-            raise Rejected('Previous Compose settings changed')
-        atomic(root / '.env', previous_env.read_bytes(), previous_env.stat().st_mode & 0o777)
-        set_image(app, record['code']['container']['reference'])
-        compose(app, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps', app['compose_service'])
+        raise Rejected('Unsupported deployment type')
 
 
 def deploy(app, prepared, verified, source, directory, expected):
@@ -487,12 +415,11 @@ def deploy(app, prepared, verified, source, directory, expected):
         if app['kind'] == 'binary':
             record['binary_sha256'] = prepared['binary_sha256']
         write_json(directory / 'transaction.json', record)
-        stop = lambda: compose(app, 'stop', app['compose_service']) if app['kind'] == 'compose' else systemctl('stop', list(reversed(app['units'])))
-        start = lambda: None if app['kind'] == 'compose' else systemctl('start', app['units'])
+        stop_order = list(reversed(app['units']))
         try:
             record['state'] = 'stopping'
             write_json(directory / 'transaction.json', record)
-            stop()
+            systemctl('stop', stop_order)
             recovery_capacity(app, recovery, include_code=False)
             record['databases'] = snapshot_databases(app, recovery / 'databases')
             record['data_directories'] = snapshot_directories(app, recovery / 'data')
@@ -500,7 +427,7 @@ def deploy(app, prepared, verified, source, directory, expected):
             record['switch_started'] = True
             write_json(directory / 'transaction.json', record)
             apply_code(app, prepared, recovery, source, sha)
-            start()
+            systemctl('start', app['units'])
             probe(app, attempts=45)
             if app['kind'] == 'binary':
                 if digest(Path(app['root']) / app['binary']) != prepared['binary_sha256']:
@@ -518,11 +445,6 @@ def deploy(app, prepared, verified, source, directory, expected):
                     pid = run(['systemctl', 'show', unit, '-p', 'MainPID', '--value']).strip()
                     if Path('/proc', pid, 'cwd').resolve() != Path(prepared['path']):
                         raise Rejected('Service still runs a previous release')
-            if app['kind'] == 'compose':
-                after = container(app)
-                before = record['code']['container']
-                if any(after[k] != before[k] for k in ('mounts', 'networks', 'ports')):
-                    raise Rejected('Compose changed existing data mounts, network or ports')
             for copy in record['databases']:
                 if digest(copy['backup']) != copy['sha256']:
                     raise Rejected('Recovery database changed before activation was accepted')
@@ -531,12 +453,10 @@ def deploy(app, prepared, verified, source, directory, expected):
                     raise Rejected('Recovery data changed before activation was accepted')
         except BaseException as error:
             try:
-                stop()
+                systemctl('stop', stop_order)
                 if record['state'] == 'switching':
                     restore_code(app, recovery, record)
-                elif app['kind'] == 'compose':
-                    compose(app, 'start', app['compose_service'])
-                start()
+                systemctl('start', app['units'])
                 probe(app, attempts=30)
                 record.update(state='rolled_back', finished_at=now())
             except BaseException:
@@ -545,7 +465,6 @@ def deploy(app, prepared, verified, source, directory, expected):
                 raise Rejected('Deployment and recovery failed; operator action required') from None
             write_json(directory / 'transaction.json', record)
             write_json(recovery / 'result.json', {**record, 'project': app['id']})
-            retire_completed_recoveries(app, directory, record)
             if not record.get('switch_started') and isinstance(error, Deferred):
                 shutil.rmtree(recovery)
                 record['recovery_discarded'] = True
@@ -596,36 +515,6 @@ def finalize(app, directory, record):
     record['bookkeeping_complete'] = True
     write_json(directory / 'transaction.json', record)
     retry_retention(directory, record['recovery'])
-    retire_completed_recoveries(app, directory, record)
-
-
-def retire_completed_recoveries(app, directory, record):
-    """Retire only marked completed copies after a verified replacement exists."""
-    if app['kind'] != 'compose' or not record.get('data_directories'):
-        return
-    directory = Path(directory)
-    current = Path(record['recovery'])
-    try:
-        if digest(current / 'previous.env') != record['code']['env_sha256']:
-            return
-        for copy in record['data_directories']:
-            if any(digest(Path(copy['backup']) / name) != value for name, value in copy['files'].items()):
-                return
-        deployed = Path(read(directory / 'deployed.json', {}).get('recovery', '/nonexistent'))
-        for path in directory.glob('recovery-*'):
-            if path in (current, deployed) or path.is_symlink() or not path.is_dir():
-                continue
-            previous = read(path / 'result.json', {})
-            if (previous.get('project') != app['id'] or previous.get('recovery') != str(path)
-                    or previous.get('state') not in ('success', 'rolled_back')):
-                continue
-            if record['state'] == 'rolled_back' and (previous['state'] != 'rolled_back'
-                    or previous.get('previous_sha') != record['previous_sha']):
-                continue
-            shutil.rmtree(path)
-    except (OSError, Rejected, KeyError):
-        # Retention never stops an accepted/restored service; retry next release.
-        return
 
 
 def retry_retention(directory, current_recovery):
@@ -659,16 +548,10 @@ def recover(app, directory, *, retry=False):
         if recovery.parent != directory or not recovery.is_dir():
             raise Rejected('Interrupted deployment recovery directory is missing')
         try:
-            if app['kind'] == 'compose':
-                compose(app, 'stop', app['compose_service'])
-            else:
-                systemctl('stop', list(reversed(app['units'])))
+            systemctl('stop', list(reversed(app['units'])))
             if state == 'switching' or state == 'rollback_failed' and record.get('switch_started'):
                 restore_code(app, recovery, record)
-            if app['kind'] == 'compose' and state == 'stopping':
-                compose(app, 'start', app['compose_service'])
-            elif app['kind'] != 'compose':
-                systemctl('start', app['units'])
+            systemctl('start', app['units'])
             probe(app, attempts=30)
             record.update(state='rolled_back', finished_at=now())
             write_json(directory / 'transaction.json', record)
